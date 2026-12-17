@@ -451,6 +451,27 @@ class TestRetryConfigMethods:
 
     assert config.should_retry(exc, attempt_count=1) is False
 
+  @pytest.mark.parametrize(
+      ("attempt_count", "jitter", "expected_delay"),
+      [(1, 0.5, 2.0), (2, 0.5, 4.0), (3, 0.5, 6.0), (3, 0.0, 8.0)],
+  )
+  def test_get_retry_delay_without_randomization(
+      self, attempt_count: int, jitter: float, expected_delay: float
+  ) -> None:
+    config = RetryConfig(initial_delay=2.0, max_delay=9.0, jitter=jitter)
+
+    def no_random_provider():
+      pytest.fail("A deterministic retry delay must not access the RNG")
+
+    adk_platform.set_random_provider(no_random_provider)
+    try:
+      assert (
+          config.get_retry_delay(attempt_count, randomize=False)
+          == expected_delay
+      )
+    finally:
+      adk_platform.reset_random_provider()
+
   def test_get_retry_delay_handles_overflow_and_negative_bounds(self) -> None:
     """Large attempt counts and non-positive jitter clamp to [0, max_delay]."""
     overflow_config = RetryConfig(

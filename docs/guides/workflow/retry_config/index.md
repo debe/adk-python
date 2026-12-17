@@ -109,6 +109,10 @@ The children take the policy when the workflow is built or copied. The workflow 
 
 The workflow's policy also covers failures of the workflow itself, such as its `timeout`, and those retry the whole sub-workflow. A retried sub-workflow does not redo work it already finished. Children that produced an output or a state change are replayed from the session's events, so only the children that had not finished, and whatever follows them, run again. A child that produced neither leaves nothing to replay and runs again on every attempt, so give a side-effecting node an output or a state change if repeating it would be harmful. Children that run again start with a fresh budget, and their in-place retries count against the workflow's `timeout`. With both `timeout` and `retry_config`, a child whose in-place retries are cut short by the workflow `timeout` can therefore run up to `max_attempts` squared times, and the run can end with `NodeTimeoutError` rather than the child's own error.
 
+### Reading the retry policy
+
+Use `should_retry(exception, attempt_count)` to check whether the failed attempt qualifies for another try. To compute the delay without drawing random jitter, use `get_retry_delay(attempt_count, randomize=False)`. It returns the capped delay before the jitter offset, without changing the configured policy or the delays ADK uses for its own retries.
+
 ### Deterministic delays under test
 
 Under test, retries should be fast and should behave the same way every run, which means turning jitter off and dropping the delays right down.

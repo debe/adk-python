@@ -127,11 +127,15 @@ class RetryConfig(BaseModel):
 
     return True
 
-  def get_retry_delay(self, attempt_count: int) -> float:
+  def get_retry_delay(
+      self, attempt_count: int, *, randomize: bool = True
+  ) -> float:
     """Calculates the delay in seconds before the next retry attempt.
 
     Args:
       attempt_count: 1-based index of the attempt that just failed.
+      randomize: If False, return the capped delay before jitter without
+        drawing from the random provider.
 
     Returns:
       Non-negative delay in seconds, capped at ``max_delay``.
@@ -158,9 +162,10 @@ class RetryConfig(BaseModel):
       # Cap the delay before jittering, so that even the widest positive
       # offset lands on max_delay rather than bunching retries at the cap.
       delay = min(delay, max_delay / (1.0 + jitter))
-      random_offset = platform_random.get_random().uniform(
-          -jitter * delay, jitter * delay
-      )
-      delay = max(0.0, delay + random_offset)
+      if randomize:
+        random_offset = platform_random.get_random().uniform(
+            -jitter * delay, jitter * delay
+        )
+        delay = max(0.0, delay + random_offset)
 
     return max(0.0, min(delay, max_delay))
