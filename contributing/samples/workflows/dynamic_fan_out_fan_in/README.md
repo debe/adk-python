@@ -58,4 +58,4 @@ ADK auto-generates numeric IDs (e.g., `@1`), but you can pass a custom `run_id` 
 **Rules**:
 
 - **Unique**: Must be unique per node for fresh executions (otherwise returns cached results).
-- **Non-Numeric**: Must contain non-numeric characters to avoid collision with auto-generated IDs.
+- **Strings or integers**: A string ID must contain a non-digit. To assign a numeric ID, pass a positive integer; future automatically generated IDs for the same child name will be higher.

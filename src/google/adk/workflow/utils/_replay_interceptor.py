@@ -60,6 +60,7 @@ def check_interception(
     node: BaseNode,
     recovered: _ChildScanState | None = None,
     current_run: DynamicNodeRun | None = None,
+    use_native_route: bool = False,
 ) -> InterceptionResult:
   """Determine if a node execution should be intercepted based on history."""
   from .._workflow import Workflow  # pylint: disable=g-import-not-at-top
@@ -104,6 +105,9 @@ def check_interception(
     )
 
   unresolved = recovered.interrupt_ids - recovered.resolved_ids
+  has_route = (
+      recovered.own_route if use_native_route else recovered.route
+  ) is not None
 
   should_run = False
   output = None
@@ -121,7 +125,7 @@ def check_interception(
     if node.rerun_on_resume and recovered.resolved_ids:
       has_result = (
           recovered.output is not None
-          or recovered.route is not None
+          or has_route
           or recovered.transfer_to_agent is not None
       )
       if recovered.finished_after_resume and (
@@ -143,7 +147,7 @@ def check_interception(
     resume_inputs = recovered.resolved_responses
 
   elif (
-      recovered.route is not None
+      has_route
       or recovered.output is not None
       or recovered.transfer_to_agent is not None
   ):

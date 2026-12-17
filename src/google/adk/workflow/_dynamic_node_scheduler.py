@@ -28,14 +28,18 @@ import logging
 from typing import Any
 from typing import TYPE_CHECKING
 
+from google.genai import types
 from pydantic import ValidationError
 
 from ..agents.base_agent import BaseAgent
 from ..agents.context import _derive_node_path
 from ..events._branch_path import _BranchPath
+from ..events._interrupts import extract_event_interrupt_ids
+from ..events._interrupts import index_open_interrupts
 from ..events._node_path_builder import join_node_path
 from ..events._node_path_builder import NodePathBuilder
 from ..events._node_path_builder import parent_node_path
+from ..events.event import Event
 from ..utils._agent_mode import AgentMode
 from ..utils._agent_mode import DefaultLlmNodeMode
 from ._base_node import BaseNode
@@ -43,6 +47,8 @@ from ._errors import DynamicNodeFailError
 from ._errors import NodeInterruptedError
 from ._errors import WorkflowInvariantError
 from ._graph import NodeLike
+from ._node_run_result import NodeRunResult
+from ._node_run_result import result_call_scope
 from ._node_runner import NodeRunner
 from ._node_state import NodeState
 from ._node_status import NodeStatus
@@ -89,13 +95,17 @@ class DynamicNodeRun:
   is_static: bool = False
   """Whether this run was scheduled as a static graph node."""
 
+  result_branch: str | None = None
+  result_route: Any = None
+  """The node's own branch and route, excluding replay's routing fallbacks."""
+
   def record_outcome(
       self,
       child_ctx: Context,
       node: BaseNode,
-      interrupt_ids: set[str],
+      interrupt_ids: set[str] | None,
   ) -> None:
-    """Record the outcome of ``child_ctx`` onto this run and ``interrupt_ids``."""
+    """Record the outcome and update ``interrupt_ids`` when supplied."""
     state = self.state
     self.route = child_ctx.route
     self.branch = child_ctx.branch
@@ -104,7 +114,8 @@ class DynamicNodeRun:
     elif child_ctx.interrupt_ids:
       state.status = NodeStatus.WAITING
       state.interrupts = list(child_ctx.interrupt_ids)
-      interrupt_ids.update(child_ctx.interrupt_ids)
+      if interrupt_ids is not None:
+        interrupt_ids.update(child_ctx.interrupt_ids)
     elif child_ctx.actions.transfer_to_agent:
       state.status = NodeStatus.COMPLETED
       self.output = child_ctx.output
@@ -137,6 +148,12 @@ class DynamicNodeState:
   run_counters: dict[str, dict[str, int]] = field(default_factory=dict)
   """Sequential execution counters per parent_path and node_name, used to allocate run IDs."""
 
+  explicit_run_ids: dict[str, dict[str, int]] = field(default_factory=dict)
+  """Highest explicit integer ID per parent and child name, even on retry."""
+
+  generated_paths: set[str] = field(default_factory=set)
+  """Allocated sequential paths, even when cancellation removes their runs."""
+
   # --- Shared (static + dynamic) ---
 
   interrupt_ids: set[str] = field(default_factory=set)
@@ -159,8 +176,26 @@ class DynamicNodeState:
   def next_run_id(self, node_name: str, parent_path: str = '') -> str:
     """Increment and return the next sequential run_id for a node name under parent_path."""
     counters = self.run_counters.setdefault(parent_path, {})
-    counters[node_name] = counters.get(node_name, 0) + 1
-    return str(counters[node_name])
+    next_id = counters.get(node_name, 0) + 1
+    floors = self.explicit_run_ids.get(parent_path)
+    if (
+        floors
+        and next_id <= (floor := floors.get(node_name, 0))
+        and join_node_path(parent_path, node_name, str(next_id))
+        not in self.generated_paths
+    ):
+      next_id = floor + 1
+    counters[node_name] = next_id
+    return str(next_id)
+
+  def record_explicit_run_id(
+      self, parent_path: str, node_name: str, run_id: int
+  ) -> None:
+    """Raises the sequential counter without rewinding it on retry."""
+    counters = self.run_counters.setdefault(parent_path, {})
+    counters[node_name] = max(counters.get(node_name, 0), run_id)
+    floors = self.explicit_run_ids.setdefault(parent_path, {})
+    floors[node_name] = max(floors.get(node_name, 0), run_id)
 
   def reserve_run_ids(self, node_path: str) -> None:
     """Records every run_id in node_path as allocated under its parent path.
@@ -268,7 +303,7 @@ class DynamicNodeScheduler:
       *,
       node_name: str | None = None,
       use_as_output: bool = False,
-      run_id: str | None = None,
+      run_id: str | int | None = None,
       use_sub_branch: bool = False,
       override_branch: str | None = None,
       override_isolation_scope: str | None = None,
@@ -340,7 +375,11 @@ class DynamicNodeScheduler:
       )
 
       if child_ctx.error or child_ctx.interrupt_ids:
-        if self._enable_replay and child_ctx.interrupt_ids:
+        if (
+            self._enable_replay
+            and child_ctx.interrupt_ids
+            and not result_call_scope.get()
+        ):
           self._state.interrupt_ids.update(child_ctx.interrupt_ids)
         return child_ctx
 
@@ -394,7 +433,7 @@ class DynamicNodeScheduler:
       *,
       node_name: str | None = None,
       use_as_output: bool = False,
-      run_id: str | None = None,
+      run_id: str | int | None = None,
       use_sub_branch: bool = False,
       override_branch: str | None = None,
       override_isolation_scope: str | None = None,
@@ -427,15 +466,21 @@ class DynamicNodeScheduler:
           _derive_node_path(target_node_name, '1', None, None, node=node)[0]
       )
 
-    if not run_id:
+    generated_id = self._enable_replay and not run_id
+    if isinstance(run_id, int):
       if self._enable_replay:
-        run_id = self._state.next_run_id(
-            target_node_name, parent_path=run_parent_path
+        self._state.record_explicit_run_id(
+            run_parent_path, target_node_name, run_id
         )
-      else:
-        run_id = '1'
-
+      run_id = str(run_id)
+    elif generated_id:
+      run_id = self._state.next_run_id(
+          target_node_name, parent_path=run_parent_path
+      )
+    run_id = run_id or '1'
     node_path = join_node_path(run_parent_path, target_node_name, run_id)
+    if generated_id:
+      self._state.generated_paths.add(node_path)
 
     if self._enable_replay and not curr_parent_path:
       # Reserve the run ids of every ancestor on that path: otherwise a
@@ -521,6 +566,15 @@ class DynamicNodeScheduler:
 
     return child_ctx
 
+  def _record_dynamic_outcome(
+      self, run: DynamicNodeRun, child_ctx: Context, node: BaseNode
+  ) -> None:
+    run.record_outcome(
+        child_ctx,
+        node,
+        None if result_call_scope.get() else self._state.interrupt_ids,
+    )
+
   async def _check_existing_run(
       self,
       curr_parent_ctx: Context,
@@ -552,6 +606,7 @@ class DynamicNodeScheduler:
         node=curr_node,
         recovered=run.recovered_state,
         current_run=run,
+        use_native_route=result_call_scope.get() and not run.is_static,
     )
 
     parent_path = curr_parent_ctx.node_path if curr_parent_ctx else ''
@@ -591,6 +646,12 @@ class DynamicNodeScheduler:
           if use_sub_branch
           else base_branch
       )
+      recovered = run.recovered_state
+      branch = (
+          run.branch
+          or (recovered.branch if recovered else None)
+          or scheduled_branch
+      )
       mock_ctx = create_mock_context(
           parent_ctx=curr_parent_ctx,
           node=curr_node,
@@ -598,11 +659,7 @@ class DynamicNodeScheduler:
           result=result,
           ancestors=ancestors,
           node_path=node_path,
-          branch=(
-              run.branch
-              or (run.recovered_state.branch if run.recovered_state else None)
-              or scheduled_branch
-          ),
+          branch=branch,
       )
       # Chronological sequence barrier wait for replayed dynamic nodes
       await self._replay_manager.wait_sequence(parent_path, key)
@@ -610,7 +667,22 @@ class DynamicNodeScheduler:
       # Static graph runs stay RUNNING until Workflow._handle_completion records
       # their outcome in deterministic loop order.
       if not run.is_static:
-        run.record_outcome(mock_ctx, curr_node, self._state.interrupt_ids)
+        if recovered and run.state.status == NodeStatus.INACTIVE:
+          run.result_route = recovered.own_route
+          run.result_branch = (
+              mock_ctx.branch
+              if recovered.result_branch is None
+              else recovered.result_branch or None
+          )
+        self._record_dynamic_outcome(run, mock_ctx, curr_node)
+        if result_call_scope.get():
+          if run.result_branch != mock_ctx.branch:
+            mock_ctx._invocation_context = (
+                mock_ctx._invocation_context.model_copy(
+                    update={'branch': run.result_branch}
+                )
+            )
+          mock_ctx.route = run.result_route
 
       return mock_ctx, True
 
@@ -654,7 +726,7 @@ class DynamicNodeScheduler:
     results = _reconstruct_node_states(
         events=filtered_events,
         base_path=node_path,
-        group_by_direct_child=False,
+        for_result=True,
         invocation_id=ic.invocation_id,
     )
 
@@ -735,18 +807,29 @@ class DynamicNodeScheduler:
     else:
       target_node = node.model_copy(update={'name': name})
 
-    task = asyncio.create_task(
-        ctx._run_node_standalone(
-            target_node,
-            node_input=node_input,
-            use_as_output=use_as_output,
-            run_id=run_id,
-            use_sub_branch=use_sub_branch,
-            override_branch=override_branch,
-            override_isolation_scope=override_isolation_scope,
-            resume_inputs=actual_resume_inputs,
-        )
-    )
+    async def execute() -> Context:
+      child_ctx = await ctx._run_node_standalone(
+          target_node,
+          node_input=node_input,
+          use_as_output=use_as_output,
+          run_id=run_id,
+          use_sub_branch=use_sub_branch,
+          override_branch=override_branch,
+          override_isolation_scope=override_isolation_scope,
+          resume_inputs=actual_resume_inputs,
+      )
+      # Both ordinary callers and result callers can await this task.
+      if recovered := run.recovered_state:
+        if (
+            recovered.published_output is not None
+            and child_ctx._published_output is None
+        ):
+          child_ctx._published_output = recovered.published_output
+        if use_as_output and recovered.published_for_parent:
+          ctx._output_delegate_published = True
+      return child_ctx
+
+    task = asyncio.create_task(execute())
     run.task = task
     try:
       child_ctx = await task
@@ -759,8 +842,55 @@ class DynamicNodeScheduler:
       if run.task is task:
         run.task = None
     if not run.is_static:
-      run.record_outcome(child_ctx, node, self._state.interrupt_ids)
+      run.result_branch = child_ctx.branch
+      run.result_route = child_ctx.route
+      self._record_dynamic_outcome(run, child_ctx, node)
     return child_ctx
+
+
+async def _seal_failed_run_interrupts(
+    ctx: Context, child_ctx: Context, replay: ReplayManager
+) -> None:
+  """Closes requests in a failed child subtree without supplying an answer."""
+  events = replay.get_events_for_rehydration(ctx, child_ctx.node_path)
+  open_ids = index_open_interrupts(events)
+  child_path = NodePathBuilder.from_string(child_ctx.node_path)
+  for event in reversed(events):
+    if not open_ids:
+      break
+    path = NodePathBuilder.from_string(event.node_info.path)
+    if path != child_path and not path.is_descendant_of(child_path):
+      continue
+    ids = open_ids.keys() & extract_event_interrupt_ids(event)
+    if not ids:
+      continue
+    call_names = {call.id: call.name for call in event.get_function_calls()}
+    for interrupt_id in ids:
+      del open_ids[interrupt_id]
+    await ctx._invocation_context._enqueue_event(
+        Event(
+            author=event.author,
+            invocation_id=event.invocation_id,
+            node_path=event.node_info.path,
+            branch=event.branch,
+            isolation_scope=event.isolation_scope,
+            error_code='CHILD_NODE_FAILED',
+            content=types.Content(
+                role='user',
+                parts=[
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id=interrupt_id,
+                            name=call_names.get(interrupt_id)
+                            or 'request_input',
+                            response={'error': str(child_ctx.error)},
+                        )
+                    )
+                    for interrupt_id in sorted(ids)
+                ],
+            ),
+        )
+    )
 
 
 async def run_node_internal(
@@ -769,7 +899,7 @@ async def run_node_internal(
     node_input: Any = None,
     *,
     use_as_output: bool = False,
-    run_id: str | None = None,
+    run_id: str | int | None = None,
     use_sub_branch: bool = False,
     override_branch: str | None = None,
     override_isolation_scope: str | None = None,
@@ -777,6 +907,7 @@ async def run_node_internal(
     return_ctx: bool = False,
     resume_inputs: dict[str, Any] | None = None,
     skip_run_id_validation: bool = False,
+    return_failure: bool = False,
 ) -> Any:
   """Executes a node dynamically (Internal Orchestration API)."""
   from ._workflow import Workflow
@@ -804,21 +935,28 @@ async def run_node_internal(
   if isinstance(node, BaseAgent) and isinstance(built_node, BaseAgent):
     built_node.parent_agent = node.parent_agent
 
-  if use_as_output:
-    if not isinstance(ctx.node, Workflow):
-      if ctx._output_delegated:
-        raise ValueError(
-            f'Node {ctx.node_path} already has a use_as_output delegate.'
-        )
-      ctx._output_delegated = True
+  if isinstance(run_id, int) and (isinstance(run_id, bool) or run_id < 1):
+    raise ValueError('An integer run_id must be positive.')
 
-  if ctx._workflow_scheduler is not None:
-    if run_id and run_id.isdigit() and not skip_run_id_validation:
+  claimed_output = use_as_output and not isinstance(ctx.node, Workflow)
+  if claimed_output:
+    if ctx._output_delegated:
       raise ValueError(
-          f'Explicit run_id "{run_id}" for node "{built_node.name}"'
-          ' must contain non-numeric characters to prevent collision'
-          ' with auto-generated IDs.'
+          f'Node {ctx.node_path} already has a use_as_output delegate.'
       )
+    ctx._output_delegated = True
+
+  if (
+      ctx._workflow_scheduler is not None
+      and isinstance(run_id, str)
+      and run_id.isdigit()
+      and not skip_run_id_validation
+  ):
+    raise ValueError(
+        f'Explicit run_id "{run_id}" for node "{built_node.name}"'
+        ' must contain non-numeric characters to prevent collision'
+        ' with auto-generated IDs.'
+    )
 
   scheduler = ctx._workflow_scheduler
   if scheduler is None:
@@ -836,22 +974,26 @@ async def run_node_internal(
         state=DynamicNodeState(), enable_replay=False
     )
 
-  child_ctx = await scheduler(
-      ctx,
-      built_node,
-      node_input,
-      node_name=built_node.name,
-      use_as_output=use_as_output,
-      run_id=run_id,
-      use_sub_branch=use_sub_branch,
-      override_branch=override_branch,
-      override_isolation_scope=override_isolation_scope,
-      resume_inputs=resume_inputs,
-  )
+  token = result_call_scope.set(True) if return_failure else None
+  try:
+    child_ctx = await scheduler(
+        ctx,
+        built_node,
+        node_input,
+        node_name=built_node.name,
+        use_as_output=use_as_output,
+        run_id=run_id,
+        use_sub_branch=use_sub_branch,
+        override_branch=override_branch,
+        override_isolation_scope=override_isolation_scope,
+        resume_inputs=resume_inputs,
+    )
+  finally:
+    if token is not None:
+      result_call_scope.reset(token)
 
   if (
-      use_as_output
-      and not isinstance(ctx.node, Workflow)
+      claimed_output
       and child_ctx
       and child_ctx.output is not None
       and not child_ctx.error
@@ -863,26 +1005,52 @@ async def run_node_internal(
   if child_ctx and child_ctx.actions.skip_summarization:
     ctx.actions.skip_summarization = True
 
-  if not return_ctx:
-    if child_ctx.error:
+  if return_ctx:
+    return child_ctx
+
+  if child_ctx.error:
+    if not return_failure:
       executed_name = child_ctx.node.name if child_ctx.node else built_node.name
       raise DynamicNodeFailError(
           message=f'Dynamic node {executed_name} failed',
           error=child_ctx.error,
           error_node_path=child_ctx.error_node_path,
       )
-    if child_ctx.interrupt_ids:
-      ctx._interrupt_ids.update(child_ctx.interrupt_ids)
-      raise NodeInterruptedError(interrupt_ids=child_ctx.interrupt_ids)
-    if raise_on_wait and child_ctx.output is None and not transfer_to_agent:
+    await _seal_failed_run_interrupts(ctx, child_ctx, scheduler._replay_manager)
+    if claimed_output and not ctx._output_delegate_published:
+      ctx._output_delegated = False
+  else:
+    if interrupt_ids := child_ctx.interrupt_ids:
+      if (
+          return_failure
+          and ctx._workflow_scheduler is not None
+          and not result_call_scope.get()
+      ):
+        scheduler._state.interrupt_ids.update(interrupt_ids)
+      ctx._interrupt_ids.update(interrupt_ids)
+      raise NodeInterruptedError(interrupt_ids=interrupt_ids)
+    if child_ctx.output is None and not transfer_to_agent:
       executed_node = child_ctx.node
       if isinstance(executed_node, Workflow) or getattr(
           executed_node, 'wait_for_output', False
       ):
-        raise NodeInterruptedError()
+        if raise_on_wait:
+          raise NodeInterruptedError()
+        if child_ctx.route is None:
+          return None
 
-  if return_ctx:
-    return child_ctx
+  if return_failure:
+    return NodeRunResult(
+        output=(
+            child_ctx._published_output if child_ctx.error else child_ctx.output
+        ),
+        route=child_ctx.route,
+        branch=child_ctx.branch,
+        run_id=child_ctx.run_id,
+        node_path=child_ctx.node_path,
+        error=child_ctx.error,
+        error_node_path=child_ctx.error_node_path,
+    )
   return child_ctx.output
 
 

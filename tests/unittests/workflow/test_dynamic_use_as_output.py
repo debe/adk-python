@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import aclosing
 from typing import Any
 from typing import AsyncGenerator
 
@@ -26,10 +27,14 @@ from google.adk.apps.app import App
 from google.adk.apps.app import ResumabilityConfig
 from google.adk.events.event import Event
 from google.adk.events.request_input import RequestInput
+from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.workflow import BaseNode
 from google.adk.workflow import FunctionNode
 from google.adk.workflow import node
+from google.adk.workflow import NodeTimeoutError
+from google.adk.workflow import RetryConfig
 from google.adk.workflow import START
+from google.adk.workflow._errors import DynamicNodeFailError
 from google.adk.workflow._workflow import Workflow
 from google.genai import types
 from pydantic import ConfigDict
@@ -38,6 +43,7 @@ from typing_extensions import override
 
 from .. import testing_utils
 from .workflow_testing_utils import get_outputs as _get_outputs
+from .workflow_testing_utils import run_workflow
 
 
 def _make_app(name: str, agent: Workflow, resumable: bool) -> App:
@@ -253,6 +259,229 @@ async def test_use_as_output_multiple_disallowed(
   # func_a's output is suppressed because it successfully delegated to func_b
   # before failing on func_c. So only func_b's output appears.
   assert outputs == ['from_b']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'publication', ['none', 'direct', 'nested', 'retry', 'ordinary']
+)
+async def test_failed_result_releases_only_an_unpublished_claim(publication):
+  @node
+  async def fallback():
+    return 'fallback'
+
+  @node(
+      retry_config=(
+          RetryConfig(max_attempts=2, initial_delay=0.0)
+          if publication == 'retry'
+          else None
+      ),
+  )
+  async def leaf(ctx: Context):
+    if publication == 'none' or ctx.attempt_count > 1:
+      ctx.output = 'never published'
+    else:
+      yield Event(output='published', route='fallback')
+    raise ValueError('failed leaf')
+
+  @node(rerun_on_resume=True)
+  async def middle(ctx: Context):
+    ctx.output = 'never published'
+    await ctx.run_node(leaf, use_as_output=True)
+
+  @node(rerun_on_resume=True)
+  async def caller(ctx: Context):
+    if publication == 'ordinary':
+      with pytest.raises(
+          DynamicNodeFailError, match='Dynamic node leaf failed'
+      ):
+        await ctx.run_node(leaf, use_as_output=True)
+      ctx.output = 'continued'
+      return
+
+    child = middle if publication == 'nested' else leaf
+    result = await ctx.run_node_for_result(child, use_as_output=True)
+    assert isinstance(result.error, ValueError)
+    assert str(result.error) == 'failed leaf'
+    if publication == 'nested':
+      assert result.node_path == 'wf@1/caller@1/middle@1'
+      assert result.error_node_path == f'{result.node_path}/leaf@1'
+    else:
+      assert result.node_path == 'wf@1/caller@1/leaf@1'
+      assert result.error_node_path == result.node_path
+
+    if publication == 'none':
+      assert result.output is None
+      replacement = await ctx.run_node_for_result(fallback, use_as_output=True)
+      assert replacement.output == 'fallback'
+    else:
+      assert result.output == 'published'
+      if publication == 'direct':
+        assert result.route == 'fallback'
+      with pytest.raises(
+          ValueError, match='already has a use_as_output delegate'
+      ):
+        await ctx.run_node_for_result(fallback, use_as_output=True)
+      ctx.output = 'continued'
+
+  @node
+  def successor(node_input):
+    return f'processed: {node_input}'
+
+  wf = Workflow(name='wf', edges=[(START, caller, successor)])
+  events, _, _ = await run_workflow(wf)
+  assert _get_outputs(events) == (
+      ['fallback', 'processed: fallback']
+      if publication == 'none'
+      else ['published', 'processed: continued']
+  )
+
+
+@pytest.mark.asyncio
+async def test_unclaimed_failure_does_not_release_another_calls_claim():
+  @node
+  def silent():
+    return None
+
+  @node
+  async def fail():
+    raise ValueError('unclaimed failure')
+
+  @node
+  def substitute():
+    return 'wrong delegate'
+
+  @node(rerun_on_resume=True)
+  async def caller(ctx: Context):
+    await ctx.run_node_for_result(silent, use_as_output=True)
+    failure = await ctx.run_node_for_result(fail)
+    assert isinstance(failure.error, ValueError)
+    with pytest.raises(
+        ValueError, match='already has a use_as_output delegate'
+    ):
+      await ctx.run_node(substitute, use_as_output=True)
+
+  @node
+  def successor():
+    return 'continued'
+
+  wf = Workflow(name='wf', edges=[(START, caller, successor)])
+  events, _, _ = await run_workflow(wf)
+  assert _get_outputs(events) == ['continued']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('nested', [False, True])
+async def test_failed_result_does_not_propagate_interrupt_from_failed_child(
+    nested,
+):
+  @node
+  async def ask_then_fail():
+    yield RequestInput(interrupt_id='question', message='continue?')
+    raise ValueError('failed after asking')
+
+  @node(rerun_on_resume=True)
+  async def middle(ctx: Context):
+    await ctx.run_node(ask_then_fail)
+
+  @node(rerun_on_resume=True)
+  async def recover(ctx: Context):
+    result = await ctx.run_node_for_result(middle if nested else ask_then_fail)
+    assert isinstance(result.error, ValueError)
+    assert ctx.interrupt_ids == set()
+    return 'recovered'
+
+  inner = Workflow(name='inner', edges=[(START, recover)])
+
+  @node
+  def successor(node_input):
+    return f'processed: {node_input}'
+
+  outer = Workflow(name='outer', edges=[(START, inner, successor)])
+  events, _, _ = await run_workflow(outer)
+  assert any(
+      'question' in (event.long_running_tool_ids or ()) for event in events
+  )
+  assert _get_outputs(events) == ['recovered', 'processed: recovered']
+
+
+async def test_failed_result_contains_output_added_by_event_plugin():
+  results = []
+
+  class PublishProgress(BasePlugin):
+
+    async def on_event_callback(self, *, invocation_context, event):
+      if event.content == types.Content(parts=[types.Part(text='progress')]):
+        return Event(output='published by plugin')
+
+  @node
+  async def child():
+    yield Event(content=types.Content(parts=[types.Part(text='progress')]))
+    raise ValueError('failed after progress')
+
+  @node(rerun_on_resume=True)
+  async def caller(ctx: Context):
+    results.append(await ctx.run_node_for_result(child))
+    return 'continued'
+
+  wf = Workflow(name='wf', edges=[(START, caller)])
+  app = App(
+      name='wf', root_agent=wf, plugins=[PublishProgress(name='progress')]
+  )
+  runner = testing_utils.InMemoryRunner(app=app)
+  events = await runner.run_async(testing_utils.get_user_content('start'))
+
+  assert _get_outputs(events) == ['published by plugin', 'continued']
+  (failure,) = results
+  assert isinstance(failure.error, ValueError)
+  assert failure.output == 'published by plugin'
+
+
+async def test_result_keeps_published_output_before_acknowledgement():
+  timed_out = asyncio.Event()
+  results = []
+
+  @node(timeout=0.1)
+  async def delegate():
+    try:
+      yield 'published'
+    finally:
+      timed_out.set()
+
+  @node
+  def fallback():
+    return 'duplicate'
+
+  @node(rerun_on_resume=True)
+  async def caller(ctx: Context):
+    results.append(await ctx.run_node_for_result(delegate, use_as_output=True))
+    with pytest.raises(
+        ValueError, match='already has a use_as_output delegate'
+    ):
+      await ctx.run_node_for_result(fallback, use_as_output=True)
+
+  @node
+  def successor():
+    return 'continued'
+
+  wf = Workflow(name='wf', edges=[(START, caller, successor)])
+  runner = testing_utils.InMemoryRunner(app=_make_app('wf', wf, False))
+  async with aclosing(
+      runner.runner.run_async(
+          user_id=runner.session.user_id,
+          session_id=runner.session.id,
+          new_message=testing_utils.get_user_content('start'),
+      )
+  ) as events:
+    while (event := await anext(events)).output is None:
+      pass
+    assert event.output == 'published'
+    await asyncio.wait_for(timed_out.wait(), timeout=2)
+    assert _get_outputs([event async for event in events]) == ['continued']
+
+  (result,) = results
+  assert isinstance(result.error, NodeTimeoutError)
+  assert result.output == 'published'
 
 
 # ---------------------------------------------------------------------------
@@ -841,24 +1070,37 @@ async def test_terminal_fan_out_lane_keeps_sub_branch(
 async def test_fast_forwarded_claimed_child_keeps_sub_branch_on_resume() -> (
     None
 ):
-  """Fast-forwarding a claimed sub-branch child restores its own sub-branch."""
+  """Replay keeps the child's branch without exposing private metadata."""
   observed_branches: list[str | None] = []
+  observed_metadata = []
+
+  class ObserveMetadata(BasePlugin):
+
+    async def on_event_callback(self, *, invocation_context, event):
+      if event.output == 'from_child':
+        observed_metadata.append(event.custom_metadata)
 
   @node
-  def fn_child() -> str:
-    return 'from_child'
+  def fn_child() -> Event:
+    return Event(output='from_child', custom_metadata={'label': 'value'})
 
   @node(rerun_on_resume=True)
   async def claimer(ctx: Context) -> AsyncGenerator[Any, None]:
     child_ctx = await ctx._run_node_internal(
         fn_child,
+        run_id='child',
         use_sub_branch=True,
         use_as_output=True,
         return_ctx=True,
     )
     observed_branches.append(child_ctx.branch)
-    if not (ctx.resume_inputs and 'resume_gate' in ctx.resume_inputs):
+    if 'resume_gate' not in ctx.resume_inputs:
       yield RequestInput(interrupt_id='resume_gate', message='continue?')
+    else:
+      child_result = await ctx.run_node_for_result(
+          fn_child, run_id='child', override_branch='not_the_original_branch'
+      )
+      observed_branches.append(child_result.branch)
 
   agent = Workflow(
       name='resume_branch_wf',
@@ -868,13 +1110,19 @@ async def test_fast_forwarded_claimed_child_keeps_sub_branch_on_resume() -> (
       ],
   )
   runner = testing_utils.InMemoryRunner(
-      app=_make_app('resume_branch_wf', agent, False)
+      app=App(
+          name='resume_branch_wf',
+          root_agent=agent,
+          plugins=[ObserveMetadata(name='metadata')],
+      )
   )
 
   events1 = await runner.run_async(testing_utils.get_user_content('start'))
   claimed_ev = next(e for e in events1 if e.output == 'from_child')
   assert claimed_ev.branch == 'claimer@1'
-  assert observed_branches == ['claimer@1.fn_child@1']
+  assert claimed_ev.custom_metadata == {'label': 'value'}
+  assert observed_metadata == [{'label': 'value'}]
+  assert observed_branches == ['claimer@1.fn_child@child']
 
   resume_payload = types.Content(
       role='user',
@@ -892,4 +1140,4 @@ async def test_fast_forwarded_claimed_child_keeps_sub_branch_on_resume() -> (
       new_message=resume_payload, invocation_id=events1[0].invocation_id
   )
 
-  assert observed_branches == ['claimer@1.fn_child@1', 'claimer@1.fn_child@1']
+  assert observed_branches == ['claimer@1.fn_child@child'] * 3

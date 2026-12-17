@@ -442,6 +442,28 @@ async def test_run_node_internal_raise_on_wait_raises_when_child_waiting(
     )
 
 
+@pytest.mark.parametrize('raise_on_wait', [False, True])
+async def test_run_node_for_result_respects_raise_on_wait(raise_on_wait):
+  ctx = _make_context()
+  child = FunctionNode(func=lambda: None, name='waiting')
+  child.wait_for_output = True
+
+  if raise_on_wait:
+    with pytest.raises(NodeInterruptedError):
+      await ctx.run_node_for_result(child, raise_on_wait=True)
+  else:
+    assert await ctx.run_node_for_result(child) is None
+
+
+@pytest.mark.parametrize('run_id', [0, -1, True])
+async def test_run_node_for_result_rejects_non_positive_integer_ids(run_id):
+  ctx = _make_context()
+  child = FunctionNode(func=lambda: 'output', name='child')
+
+  with pytest.raises(ValueError, match='integer run_id must be positive'):
+    await ctx.run_node_for_result(child, run_id=run_id)
+
+
 async def test_run_node_standalone_runs_node_directly():
   """run_node_standalone invokes NodeRunner and returns the child Context."""
   # Arrange

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from typing import Any
+from typing import TYPE_CHECKING
 
 from google.adk.platform import time as platform_time
 from google.adk.platform import uuid as platform_uuid
@@ -24,12 +25,16 @@ from pydantic import ConfigDict
 from pydantic import Field
 from pydantic import field_serializer
 from pydantic import model_validator
+from pydantic import PrivateAttr
 
 from ..models.llm_response import LlmResponse
 from ..utils import _model_copy
 from ..utils._schema_utils import top_level_input_keys
 from ._node_path_builder import NodePathBuilder
 from .event_actions import EventActions
+
+if TYPE_CHECKING:
+  from ..agents.context import Context
 
 _CONVENIENCE_KWARGS = frozenset({'message', 'state', 'route', 'node_path'})
 
@@ -180,6 +185,8 @@ class Event(LlmResponse):
   Computed: set to the current time when the event is created.
   """
   ### END_GENERATED_CODE: Event
+
+  _publishing_context: tuple[Context, bool] | None = PrivateAttr(default=None)
 
   __deepcopy__ = _model_copy.deep_copy_model
 

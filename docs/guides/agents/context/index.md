@@ -178,6 +178,7 @@ Primitives for executing child nodes dynamically and signaling edge routing in w
 | Member | Kind | Return or Signature | Description |
 | :--- | :--- | :--- | :--- |
 | `run_node` | Method | `async (node, node_input=None, *, use_as_output=False, run_id=None, use_sub_branch=False, override_branch=None, override_isolation_scope=None, raise_on_wait=False) -> Any` | Dynamically executes a child node within a workflow graph. |
+| `run_node_for_result` | Method | Same arguments as `run_node`; returns `NodeRunResult \| None`. | Reports a completed or failed child run. See [NodeRunResult](../../workflow/dynamic_nodes/index.md#noderunresult). |
 | `output` | Property | `Any` | Execution output value for a node in a workflow graph. |
 | `route` | Property | `RouteValue \| list[RouteValue] \| None` | Routing signal for conditional edge traversal in workflows. |
 
@@ -338,7 +339,7 @@ Prefixed keys such as `user:` and `temp:` bypass `state_schema` validation. Sche
 
 A write to `ctx.state` updates the in-memory session immediately, but reaches the session service only when an event carries the accumulated `state_delta`. Modifying state inside a long-running async generator that yields no events therefore leaves those changes unpersisted until the generator completes.
 
-The `run_node` method requires the calling node to have `rerun_on_resume=True`. The check is unconditional and raises a `ValueError` even outside a resumable workflow, because a dynamically scheduled node can be interrupted and the parent node has to re-run to collect the child result.
+Both `run_node` and `run_node_for_result` require the calling node to have `rerun_on_resume=True`. The check is unconditional and raises a `ValueError` even outside a resumable workflow, because a dynamically scheduled node can be interrupted and the parent node has to re-run to collect the child result.
 
 ## Related samples
 

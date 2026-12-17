@@ -70,6 +70,9 @@ from .utils.model_name_utils import is_gemini_model
 from .utils.model_name_utils import is_gemini_model_id_check_disabled
 from .workflow._base_node import _walk_static_nodes
 from .workflow._base_node import BaseNode
+from .workflow._node_runner import event_for_replay
+from .workflow._node_runner import record_published_output
+from .workflow._node_runner import snapshot_ancestor_branches
 
 if TYPE_CHECKING:
   from .agents.llm_agent import LlmAgent
@@ -841,6 +844,15 @@ class Runner:
               'Unexpected node event queue item:'
               f' {type(event_or_done).__name__}'
           )
+        publication = event_or_done._publishing_context
+        if publication is not None:
+          event_or_done._publishing_context = None
+          publisher, native = publication
+          node_author = event_or_done.author
+          node_branch = publisher.branch
+          actions = event_or_done.actions
+          node_route = actions.route if actions else None
+          ancestor_branches = snapshot_ancestor_branches(publisher)
         output_event = await self._process_event_with_plugin_callbacks(
             invocation_context=ic,
             event=event_or_done,
@@ -851,11 +863,26 @@ class Runner:
               and output_event.node_info.message_as_output
               and output_event.content is not None
           ):
-            output_event = output_event.model_copy()
-            output_event.output = None
-          await self.session_service.append_event(
-              session=ic.session, event=output_event
+            output_event = output_event.model_copy(update={'output': None})
+          # Keep replay metadata out of the plugin and public event.
+          stored_event = (
+              event_for_replay(
+                  output_event,
+                  publisher,
+                  node_branch,
+                  node_route,
+                  ancestor_branches,
+                  native,
+                  node_author,
+              )
+              if publication is not None
+              else output_event
           )
+          await self.session_service.append_event(
+              session=ic.session, event=stored_event
+          )
+        if publication is not None:
+          record_published_output(output_event, publisher)
         yield output_event
 
         if isinstance(processed_signal, asyncio.Event):

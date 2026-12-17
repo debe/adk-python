@@ -43,6 +43,9 @@ RESTORED_EVENT_KEY = INTERNAL_METADATA_PREFIX + "restored_event"
 UNSTORED_EVENT_KEY = INTERNAL_METADATA_PREFIX + "unstored_event"
 """Set on events that ADK adds to a live session without storing them."""
 
+NODE_REPLAY_KEY = INTERNAL_METADATA_PREFIX + "node_replay"
+"""Native node routes and branches when the published event differs."""
+
 
 def _is_internal_key(key: Any) -> bool:
   return isinstance(key, str) and key.startswith(INTERNAL_METADATA_PREFIX)

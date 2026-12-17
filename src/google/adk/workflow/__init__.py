@@ -28,6 +28,7 @@ if TYPE_CHECKING:
   from ._join_node import JoinNode
   from ._node import Node
   from ._node import node
+  from ._node_run_result import NodeRunResult
   from ._retry_config import RetryConfig
   from ._workflow import Workflow
 
@@ -38,6 +39,7 @@ _LAZY_MEMBERS: dict[str, str] = {
     'FunctionNode': '._function_node',
     'JoinNode': '._join_node',
     'Node': '._node',
+    'NodeRunResult': '._node_run_result',
     'NodeTimeoutError': '._errors',
     'RetryConfig': '._retry_config',
     'START': '._base_node',
@@ -51,6 +53,7 @@ __all__ = [
     'FunctionNode',
     'JoinNode',
     'Node',
+    'NodeRunResult',
     'NodeTimeoutError',
     'RetryConfig',
     'START',

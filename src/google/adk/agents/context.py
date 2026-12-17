@@ -48,6 +48,7 @@ if TYPE_CHECKING:
   from ..workflow._dynamic_node_scheduler import DynamicNodeScheduler
   from ..workflow._graph import NodeLike
   from ..workflow._graph import RouteValue
+  from ..workflow._node_run_result import NodeRunResult
   from .invocation_context import InvocationContext
 
 _MAX_PARENT_DEPTH = 50
@@ -212,6 +213,8 @@ class Context(ReadonlyContext):
     self._attempt_count = attempt_count
     self._output_delegated = False
     self._delegated_output: Any = None
+    self._published_output: Any = None
+    self._output_delegate_published = False
     self._output_value: Any = None
     self._output_emitted: bool = False
     self._route_value: RouteValue | list[RouteValue] | None = None
@@ -439,7 +442,7 @@ class Context(ReadonlyContext):
       node_input: Any = None,
       *,
       use_as_output: bool = False,
-      run_id: str | None = None,
+      run_id: str | int | None = None,
       use_sub_branch: bool = False,
       override_branch: str | None = None,
       override_isolation_scope: str | None = None,
@@ -468,9 +471,10 @@ class Context(ReadonlyContext):
         published on the outermost claiming ancestor's branch (so with
         ``use_sub_branch`` tool calls, tool responses such as ``finish_task``,
         and intermediate events stay isolated on the sub-branch).
-      run_id: An optional custom run ID for the dynamic node execution. If not
-        provided, a default run ID is generated. Useful for correlating events
-        across runs.
+      run_id: An optional ID for correlating events. Pass a positive integer
+        for a numeric ID. In a workflow, a string ID must contain a non-digit,
+        and subsequent generated IDs for the same child name are higher than
+        any explicitly assigned integer ID. If omitted, an ID is generated.
       use_sub_branch: If True, the dynamic node will be executed in a sub-branch
         to isolate its state and events from the main branch.
       override_branch: An optional branch to use instead of parent's branch.
@@ -495,13 +499,49 @@ class Context(ReadonlyContext):
         return_ctx=False,
     )
 
+  async def run_node_for_result(
+      self,
+      node: NodeLike,
+      node_input: Any = None,
+      *,
+      use_as_output: bool = False,
+      run_id: str | int | None = None,
+      use_sub_branch: bool = False,
+      override_branch: str | None = None,
+      override_isolation_scope: str | None = None,
+      raise_on_wait: bool = False,
+  ) -> NodeRunResult | None:
+    """Runs a child node and returns its completed or failed outcome.
+
+    Arguments and interruption behavior are the same as for ``run_node``.
+    Await this method directly. A child failure is returned in ``error``
+    rather than raised, even if the child requested input before failing.
+    On failure, a ``use_as_output`` claim is released if no event carried
+    the child's or its delegate's output for this caller.
+
+    Returns:
+      The child result, or None if the child waits without an interrupt and
+      ``raise_on_wait`` is False.
+    """
+    return await self._run_node_internal(
+        node,
+        node_input,
+        use_as_output=use_as_output,
+        run_id=run_id,
+        use_sub_branch=use_sub_branch,
+        override_branch=override_branch,
+        override_isolation_scope=override_isolation_scope,
+        raise_on_wait=raise_on_wait,
+        return_failure=True,
+    )
+
   async def _run_node_internal(
       self,
       node: NodeLike,
       node_input: Any = None,
       *,
       use_as_output: bool = False,
-      run_id: str | None = None,
+      run_id: str | int | None = None,
       use_sub_branch: bool = False,
       override_branch: str | None = None,
       override_isolation_scope: str | None = None,
@@ -509,12 +549,14 @@ class Context(ReadonlyContext):
       return_ctx: bool = False,
       resume_inputs: dict[str, Any] | None = None,
       skip_run_id_validation: bool = False,
+      return_failure: bool = False,
   ) -> Any:
     """Executes a node dynamically (Internal Orchestration API).
 
     See public ``run_node`` for public argument details.
     Additional internal args:
       return_ctx: If True, returns the child's Context instead of its output.
+      return_failure: If True, returns a NodeRunResult for success or failure.
     """
 
     from ..workflow import _dynamic_node_scheduler
@@ -532,6 +574,7 @@ class Context(ReadonlyContext):
         return_ctx=return_ctx,
         resume_inputs=resume_inputs,
         skip_run_id_validation=skip_run_id_validation,
+        return_failure=return_failure,
     )
 
   # ============================================================================

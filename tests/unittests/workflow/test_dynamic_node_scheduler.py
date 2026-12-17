@@ -97,6 +97,7 @@ def _make_event(
   event.output = output
   event.error_code = None
   event.partial = False
+  event.custom_metadata = None
   event.node_info = MagicMock(spec=NodeInfo)
   event.node_info.path = path
   event.node_info.output_for = output_for

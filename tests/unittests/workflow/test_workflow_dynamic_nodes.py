@@ -25,15 +25,21 @@ and use_as_output delegation.
 
 import asyncio
 import contextlib
+from dataclasses import FrozenInstanceError
 from typing import Any
 from typing import AsyncGenerator
 from unittest import mock
 
 from google.adk.agents.context import Context
+from google.adk.apps.app import App
 from google.adk.events.event import Event
+from google.adk.events.event_actions import EventActions
+from google.adk.events.request_input import RequestInput
+from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.workflow import node
+from google.adk.workflow import NodeRunResult
 from google.adk.workflow import START
 from google.adk.workflow._errors import DynamicNodeFailError
 from google.adk.workflow._retry_config import RetryConfig
@@ -44,6 +50,7 @@ from pydantic import BaseModel
 import pytest
 
 from .workflow_testing_utils import create_runner
+from .workflow_testing_utils import run_workflow
 
 # --- Helpers ---
 
@@ -433,6 +440,406 @@ async def test_dynamic_node_run_id_reused_on_resume():
   ]
   assert len(resumed_output_events) == 1
   assert resumed_output_events[0].node_info.run_id == original_run_id
+
+
+@pytest.mark.asyncio
+async def test_run_node_for_result_replays_numeric_ids_and_resumes_successor():
+  runs = []
+  results = []
+  approval_results = []
+  successor_inputs = []
+
+  @node
+  async def completed(ctx: Context):
+    runs.append(ctx.run_id)
+    yield Event(output=f'from {ctx.run_id}', route=['next', 0])
+
+  @node(rerun_on_resume=True)
+  async def approval(ctx: Context):
+    if 'approval' in ctx.resume_inputs:
+      yield ctx.resume_inputs['approval']['value']
+      return
+    yield Event(
+        content=types.Content(
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        name='tool', args={}, id='approval'
+                    )
+                )
+            ]
+        ),
+        long_running_tool_ids={'approval'},
+    )
+
+  @node(rerun_on_resume=True)
+  async def parent(ctx: Context):
+    assert await ctx.run_node(completed, run_id=8) == 'from 8'
+    low = await ctx.run_node_for_result(completed, run_id=2)
+    assert low is not None and low.run_id == '2' and low.output == 'from 2'
+    generated = await ctx.run_node_for_result(
+        completed, override_branch='custom', use_sub_branch=True
+    )
+    results.append(generated)
+    approval_results.append(
+        await ctx.run_node_for_result(approval, run_id=12, use_as_output=True)
+    )
+
+  @node
+  def successor(node_input):
+    successor_inputs.append(node_input)
+    return f'processed: {node_input}'
+
+  wf = Workflow(name='wf', edges=[(START, parent, successor)])
+  ss = InMemorySessionService()
+  runner = create_runner(app_name='test', node=wf, session_service=ss)
+  session = await ss.create_session(app_name='test', user_id='u')
+
+  first = await _run(runner, ss, session, 'start')
+  assert _interrupt_ids(first) == {'approval'}
+  assert approval_results == []
+  assert successor_inputs == []
+  approval_event = next(e for e in first if e.long_running_tool_ids)
+  assert approval_event.node_info.path == 'wf@1/parent@1/approval@12'
+
+  resumed = await _resume(runner, ss, session, 'approval', 'approved')
+  assert _outputs(resumed) == ['approved', 'processed: approved']
+  assert successor_inputs == ['approved']
+  (approved,) = approval_results
+  assert approved is not None and approved.run_id == '12'
+  assert approved.output == 'approved'
+  assert runs == ['8', '2', '9']
+  expected = NodeRunResult(
+      output='from 9',
+      route=['next', 0],
+      branch='custom.completed@9',
+      run_id='9',
+      node_path='wf@1/parent@1/completed@9',
+      error=None,
+      error_node_path='',
+  )
+  assert results == [expected, expected]
+  with pytest.raises(FrozenInstanceError):
+    results[0].run_id = '10'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cancelled', [False, True])
+async def test_explicit_run_id_keeps_numeric_floor_on_parent_retry(cancelled):
+  runs = []
+  first_output_published = asyncio.Event()
+
+  @node
+  async def numbered(ctx: Context):
+    runs.append(ctx.run_id)
+    yield ctx.run_id
+    if cancelled and ctx.run_id == '1':
+      first_output_published.set()
+      await asyncio.Future()
+
+  @node
+  async def fail():
+    raise ValueError('retry parent')
+
+  @node(
+      rerun_on_resume=True,
+      retry_config=RetryConfig(max_attempts=2, initial_delay=0.0),
+  )
+  async def parent(ctx: Context):
+    if cancelled and ctx.attempt_count == 1:
+      task = asyncio.create_task(ctx.run_node(numbered))
+      await first_output_published.wait()
+      task.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await task
+    else:
+      assert await ctx.run_node(numbered) == '1'
+    if ctx.attempt_count == 1:
+      await ctx.run_node(numbered, run_id=8)
+      await ctx.run_node(fail)
+    result = await ctx.run_node_for_result(numbered)
+    return f'generated: {result.output}'
+
+  wf = Workflow(name='wf', edges=[(START, parent)])
+  events, _, _ = await asyncio.wait_for(run_workflow(wf), timeout=5)
+  assert _outputs(events) == ['1', '8', '9', 'generated: 9']
+  assert runs == ['1', '8', '9']
+
+
+@pytest.mark.parametrize('result_first', [False, True])
+async def test_shared_failed_run_returns_published_output(result_first):
+  published = asyncio.Event()
+  can_fail = asyncio.Event()
+  executions = []
+  results = []
+
+  @node
+  async def child():
+    executions.append('child')
+    yield 'published'
+    published.set()
+    await can_fail.wait()
+    raise ValueError('child failed')
+
+  @node(rerun_on_resume=True)
+  async def parent(ctx: Context):
+    async def ordinary():
+      with pytest.raises(DynamicNodeFailError, match='Dynamic node child'):
+        await ctx.run_node(child, run_id='shared')
+
+    async def result():
+      results.append(await ctx.run_node_for_result(child, run_id='shared'))
+
+    first, join = (result, ordinary) if result_first else (ordinary, result)
+    task = asyncio.create_task(first())
+    await published.wait()
+    can_fail.set()
+    await join()
+    await task
+    return 'continued'
+
+  wf = Workflow(name='wf', edges=[(START, parent)])
+  events, _, _ = await asyncio.wait_for(run_workflow(wf), timeout=5)
+
+  assert executions == ['child']
+  assert _outputs(events) == ['published', 'continued']
+  (failure,) = results
+  assert isinstance(failure.error, ValueError)
+  assert failure.output == 'published'
+
+
+@pytest.mark.parametrize('ordinary_first', [False, True])
+@pytest.mark.parametrize(
+    'plugin_route', ['unchanged', 'label_only', None, 'plugin_route']
+)
+async def test_result_replays_cleared_branch_and_own_route(
+    ordinary_first, plugin_route
+):
+  results = []
+  leaf_runs = []
+
+  @node
+  async def leaf():
+    leaf_runs.append(True)
+    yield Event(output='published', route='leaf_route', branch='')
+
+  @node(rerun_on_resume=True)
+  async def delegate(ctx: Context):
+    await ctx.run_node(leaf, use_as_output=True)
+
+  class RerouteLeaf(BasePlugin):
+
+    async def on_event_callback(self, *, invocation_context, event):
+      if event.output == 'published':
+        if plugin_route == 'label_only':
+          return Event(author='display_label')
+        return Event(
+            author='display_label',
+            branch='plugin_lane',
+            actions=EventActions(route=plugin_route),
+        )
+
+  @node(rerun_on_resume=True)
+  async def parent(ctx: Context):
+    branch = 'replacement_lane' if ctx.resume_inputs else 'delegate_lane'
+    for _ in range(2):
+      if ordinary_first:
+        assert (
+            await ctx.run_node(leaf, run_id='direct', override_branch='lane')
+            == 'published'
+        )
+        assert (
+            await ctx.run_node(
+                delegate, run_id='nested', override_branch=branch
+            )
+            == 'published'
+        )
+      leaf_result = await ctx.run_node_for_result(
+          leaf, run_id='direct', override_branch='lane'
+      )
+      delegate_result = await ctx.run_node_for_result(
+          delegate, run_id='nested', override_branch=branch
+      )
+      results.append((leaf_result, delegate_result))
+    if 'gate' not in ctx.resume_inputs:
+      yield RequestInput(interrupt_id='gate', message='continue?')
+    else:
+      yield 'finished'
+
+  wf = Workflow(name='wf', edges=[(START, parent)])
+  ss = InMemorySessionService()
+  app = App(
+      name='test',
+      root_agent=wf,
+      plugins=[]
+      if plugin_route == 'unchanged'
+      else [RerouteLeaf(name='reroute')],
+  )
+  runner = create_runner(app=app, session_service=ss)
+  session = await ss.create_session(app_name='test', user_id='u')
+  first = await _run(runner, ss, session, 'start')
+  resumed = await _resume(runner, ss, session, 'gate', 'ok')
+
+  leaf_events = [event for event in first if event.output == 'published']
+  if plugin_route != 'unchanged':
+    assert [event.author for event in leaf_events] == ['display_label'] * 2
+  if plugin_route in ('unchanged', 'label_only'):
+    assert [event.branch for event in leaf_events] == [None, 'delegate_lane']
+    assert [event.actions.route for event in leaf_events] == ['leaf_route'] * 2
+  else:
+    assert [event.branch for event in leaf_events] == ['plugin_lane'] * 2
+    assert [event.actions.route for event in leaf_events] == [plugin_route] * 2
+  assert _outputs(resumed) == ['finished']
+  assert len(leaf_runs) == 2
+  assert len(results) == 4
+  for leaf_result, delegate_result in results:
+    assert leaf_result.branch is None
+    assert leaf_result.route == 'leaf_route'
+    assert delegate_result.output == 'published'
+    assert delegate_result.branch == 'delegate_lane'
+    assert delegate_result.route is None
+
+
+async def test_replays_route_only_result_when_plugin_removes_the_route():
+  executions = []
+  routes = []
+
+  class RemoveRoute(BasePlugin):
+
+    async def on_event_callback(self, *, invocation_context, event):
+      if event.actions and event.actions.route is False:
+        return Event(actions=EventActions())
+
+  @node
+  async def child():
+    executions.append('child')
+    yield Event(route=False)
+
+  @node(rerun_on_resume=True)
+  async def parent(ctx: Context):
+    result = await ctx.run_node_for_result(child)
+    routes.append(result.route)
+    if 'gate' not in ctx.resume_inputs:
+      yield RequestInput(interrupt_id='gate', message='continue?')
+    else:
+      yield 'finished'
+
+  wf = Workflow(name='wf', edges=[(START, parent)])
+  app = App(name='test', root_agent=wf, plugins=[RemoveRoute(name='remove')])
+  ss = InMemorySessionService()
+  runner = create_runner(app=app, session_service=ss)
+  session = await ss.create_session(app_name='test', user_id='u')
+  first = await _run(runner, ss, session, 'start')
+  resumed = await _resume(runner, ss, session, 'gate', 'ok')
+
+  assert all(not e.actions or e.actions.route is None for e in first)
+  assert _outputs(resumed) == ['finished']
+  assert routes == [False, False]
+  assert executions == ['child']
+
+
+@pytest.mark.parametrize('nested', [False, True])
+async def test_handled_failure_does_not_restore_its_request_on_resume(nested):
+  failures = []
+
+  @node
+  async def ask_then_fail():
+    yield RequestInput(interrupt_id='discarded', message='discard me')
+    raise ValueError('handled failure')
+
+  @node(rerun_on_resume=True)
+  async def middle(ctx: Context):
+    await ctx.run_node(ask_then_fail)
+
+  @node(rerun_on_resume=True)
+  async def approve(ctx: Context):
+    if 'gate' in ctx.resume_inputs:
+      yield 'approved'
+    else:
+      yield RequestInput(interrupt_id='gate', message='continue?')
+
+  @node(rerun_on_resume=True)
+  async def parent(ctx: Context):
+    failure = await ctx.run_node_for_result(middle if nested else ask_then_fail)
+    failures.append(str(failure.error))
+    approved = await ctx.run_node_for_result(approve)
+    yield f'handled: {approved.output}'
+
+  wf = Workflow(name='wf', edges=[(START, parent)])
+  ss = InMemorySessionService()
+  runner = create_runner(app_name='test', node=wf, session_service=ss)
+  session = await ss.create_session(app_name='test', user_id='u')
+  first = await _run(runner, ss, session, 'start')
+  assert _interrupt_ids(first) == {'discarded', 'gate'}
+  resumed = await _resume(runner, ss, session, 'gate', 'ok')
+
+  assert failures == ['handled failure', 'handled failure']
+  assert _outputs(resumed) == ['approved', 'handled: approved']
+
+
+@pytest.mark.parametrize('ordinary_starts_resume', [False, True])
+async def test_result_keeps_output_claim_when_delegate_fails_after_resume(
+    ordinary_starts_resume,
+):
+  failures = []
+  rerun_entered = asyncio.Event()
+  can_fail = asyncio.Event()
+
+  @node(rerun_on_resume=True)
+  async def delegate(ctx: Context):
+    if 'gate' in ctx.resume_inputs:
+      if ordinary_starts_resume:
+        rerun_entered.set()
+        await can_fail.wait()
+      ctx.output = 'unpublished'
+      raise ValueError('failed on resume')
+    yield 'published'
+    yield RequestInput(interrupt_id='gate', message='continue?')
+
+  @node
+  def fallback():
+    return 'duplicate'
+
+  @node(rerun_on_resume=True)
+  async def parent(ctx: Context):
+    if ordinary_starts_resume and ctx.resume_inputs:
+
+      async def ordinary():
+        with pytest.raises(DynamicNodeFailError, match='Dynamic node delegate'):
+          await ctx.run_node(delegate, run_id='shared', use_as_output=True)
+
+      task = asyncio.create_task(ordinary())
+      await rerun_entered.wait()
+      can_fail.set()
+      failure = await ctx.run_node_for_result(delegate, run_id='shared')
+      await task
+    else:
+      failure = await ctx.run_node_for_result(
+          delegate, run_id='shared', use_as_output=True
+      )
+    failures.append((str(failure.error), failure.output))
+    with pytest.raises(
+        ValueError, match='already has a use_as_output delegate'
+    ):
+      await ctx.run_node_for_result(fallback, use_as_output=True)
+
+  @node
+  def successor():
+    return 'continued'
+
+  wf = Workflow(name='wf', edges=[(START, parent, successor)])
+  ss = InMemorySessionService()
+  runner = create_runner(app_name='test', node=wf, session_service=ss)
+  session = await ss.create_session(app_name='test', user_id='u')
+  first = await _run(runner, ss, session, 'start')
+  assert _outputs(first) == ['published']
+  assert _interrupt_ids(first) == {'gate'}
+  resumed = await asyncio.wait_for(
+      _resume(runner, ss, session, 'gate', 'ok'), timeout=5
+  )
+
+  assert failures == [('failed on resume', 'published')]
+  assert _outputs(resumed) == ['continued']
 
 
 # =========================================================================

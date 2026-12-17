@@ -24,15 +24,19 @@ User-facing ctx.run_node() wraps this and returns just ctx.output.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
+from collections.abc import Sequence
 import logging
 from typing import Any
 from typing import TYPE_CHECKING
 
 from ..events import _rewind_events
 from ..events._branch_path import _BranchPath
+from ..events._internal_metadata import NODE_REPLAY_KEY
 from ..events._node_path_builder import NodePathBuilder
 from ..telemetry import node_tracing
 from ._errors import DynamicNodeFailError
+from ._node_run_result import result_call_scope
 from .utils._retry_utils import _delegates_item_retry
 
 if TYPE_CHECKING:
@@ -42,6 +46,97 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger("google_adk." + __name__)
+
+
+def _published_output(event: Event) -> Any:
+  if (
+      event.output is None
+      and event.node_info
+      and event.node_info.message_as_output
+  ):
+    return event.content
+  return event.output
+
+
+def _credited_ancestors(
+    ctx: Context, paths: Sequence[str]
+) -> Iterator[Context]:
+  ancestor = ctx.parent_ctx
+  for path in paths:
+    if ancestor is None or ancestor.node_path != path:
+      break
+    yield ancestor
+    ancestor = ancestor.parent_ctx
+
+
+def snapshot_ancestor_branches(ctx: Context) -> dict[str, str] | None:
+  if ctx._output_for_ancestors:
+    return {
+        a.node_path: a.branch or ""
+        for a in _credited_ancestors(ctx, ctx._output_for_ancestors)
+    }
+  return None
+
+
+def event_for_replay(
+    event: Event,
+    ctx: Context,
+    branch: str | None,
+    route: Any,
+    ancestor_branches: dict[str, str] | None,
+    native: bool,
+    author: str,
+) -> Event:
+  if (
+      ancestor_branches
+      and event.node_info
+      and _published_output(event) is not None
+  ):
+    branches = {
+        path: ancestor_branches[path]
+        for path in event.node_info.output_for or ()
+        if path in ancestor_branches
+    }
+  else:
+    branches = None
+  if branch != event.branch:
+    if branches is None:
+      branches = {}
+    branches[ctx.node_path] = branch or ""
+  published_route = event.actions.route if event.actions else None
+  route_changed = (
+      type(route) is not type(published_route) or route != published_route
+  )
+  # A relay or a plugin can give the published event a different author.
+  keep_origin = not native or author != event.author
+  if not branches and not route_changed and not keep_origin:
+    return event
+  replay = {"branches": branches} if branches else {}
+  if route_changed:
+    replay["route"] = route
+  if keep_origin:
+    replay["native"] = native
+  return event.model_copy(
+      update={
+          "custom_metadata": {
+              **(event.custom_metadata or {}),
+              NODE_REPLAY_KEY: replay,
+          }
+      }
+  )
+
+
+def record_published_output(event: Event, ctx: Context) -> None:
+  """Record actual output for the publishing run and its claiming ancestors."""
+  output = _published_output(event)
+  if output is None:
+    return
+  ctx._published_output = output
+  paths = event.node_info.output_for if event.node_info else None
+  if paths and len(paths) > 1:
+    for ancestor in _credited_ancestors(ctx, paths[1:]):
+      ancestor._published_output = output
+      ancestor._output_delegate_published = True
 
 
 def _has_non_output_content(event: Event) -> bool:
@@ -160,10 +255,12 @@ class NodeRunner:
     for the node's results.
     """
     attempt_count = 1
+    published_output = None
     while True:
       ctx = self._create_child_context(
           resume_inputs, attempt_count=attempt_count
       )
+      ctx._published_output = published_output
       # A retry after a dynamic child failure rewinds to this point, so it
       # replays only the children this attempt completed.
       counters_at_start = self._snapshot_dynamic_children(ctx)
@@ -228,6 +325,7 @@ class NodeRunner:
       )
       attempt_count += 1
       await self._wait_for_enqueued_events(ctx)
+      published_output = ctx._published_output
 
   async def _wait_for_enqueued_events(self, ctx: Context) -> None:
     """Waits until every event enqueued so far has been appended to the session.
@@ -573,6 +671,10 @@ class NodeRunner:
   def _enrich_event(self, event: Event, ctx: Context) -> None:
     """Set author, node_info, invocation_id on the event."""
     is_native_event = self._is_native_event(event)
+    # A scheduled run can have both ordinary and result callers. Preserve
+    # the same routing decision _track_event_in_context made before stamping.
+    if ctx._workflow_scheduler is not None or result_call_scope.get():
+      event._publishing_context = (ctx, is_native_event)
     event.author = ctx.event_author or self._node.name
     event.invocation_id = ctx._invocation_context.invocation_id
     event.node_info.path = ctx.node_path
@@ -597,7 +699,7 @@ class NodeRunner:
       if ctx._output_for_ancestors and not event.get_function_responses():
         claimer = _explicit_output_claimer(ctx)
         if claimer is not None:
-          event.branch = claimer._invocation_context.branch
+          event.branch = claimer.branch
     # stamp the scope tag.
     if event.isolation_scope is None and ctx.isolation_scope is not None:
       event.isolation_scope = ctx.isolation_scope

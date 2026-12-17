@@ -31,9 +31,11 @@ from pydantic import TypeAdapter
 from pydantic import ValidationError
 
 from ...events._branch_path import _BranchPath
+from ...events._internal_metadata import NODE_REPLAY_KEY
 from ...events._interrupts import extract_event_interrupt_ids
 from ...events._interrupts import is_interrupt_event
 from ...events._node_path_builder import NodePathBuilder
+from ...events._node_path_builder import parent_node_path
 from ...events.event import Event
 from ...flows.llm_flows.tools._functions import _collect_function_call_ids
 from ...utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
@@ -77,6 +79,18 @@ class _ChildScanState:
 
   branch: str | None = None
   """The branch seen on the child's own non-claimed events, if any."""
+
+  result_branch: str | None = None
+  """The child's branch for result replay; '' means explicitly unbranched."""
+
+  own_route: RouteValue | list[RouteValue] | None = None
+  """The child's own route, excluding routes taken by output delegates."""
+
+  published_output: Any = None
+  """Last output carried by an event, even if a later event cleared output."""
+
+  published_for_parent: bool = False
+  """Whether that run's events ever credited its parent with output."""
 
   isolation_scope: str | None = None
   """The isolation scope seen on the child's events, if any."""
@@ -366,6 +380,8 @@ def _reconstruct_node_states(
     base_path: str,
     invocation_id: str,
     group_by_direct_child: bool = False,
+    *,
+    for_result: bool = False,
 ) -> dict[str, _ChildScanState]:
   """Scans session events to reconstruct node states for resume."""
   scan_states: dict[str, _ChildScanState] = {}
@@ -531,6 +547,20 @@ def _reconstruct_node_states(
     is_native = not event.author or event.author in (
         event_path_builder.static_path.split('/')
     )
+    event_route = event.actions.route if event.actions else None
+    if for_result:
+      replay = (event.custom_metadata or {}).get(NODE_REPLAY_KEY, {})
+      branches = replay.get('branches', {})
+      result_native = replay.get('native', is_native)
+      if base_path in branches:
+        child.result_branch = branches[base_path]
+      elif is_direct and result_native and not is_tool_branch:
+        child.result_branch = event.branch or ''
+      if is_direct and result_native:
+        own_route = replay.get('route', event_route)
+        if own_route is not None:
+          child.own_route = own_route
+
     if (
         is_direct
         and is_native
@@ -561,6 +591,13 @@ def _reconstruct_node_states(
 
     # 5. Extract output and route
     if is_direct or is_delegated:
+      if has_output and for_result:
+        child.published_output = (
+            event.content if use_message_as_output else event.output
+        )
+        child.published_for_parent |= parent_node_path(base_path) in (
+            event.node_info.output_for or ()
+        )
       if event.output is not None:
         child.output = event.output
         if (
@@ -572,8 +609,8 @@ def _reconstruct_node_states(
           child.branch = event.branch
       elif use_message_as_output:
         child.output = event.content
-      if event.actions and event.actions.route is not None:
-        child.route = event.actions.route
+      if event_route is not None:
+        child.route = event_route
       if event.actions and event.actions.transfer_to_agent is not None:
         child.transfer_to_agent = event.actions.transfer_to_agent
 
@@ -592,6 +629,8 @@ def _reconstruct_node_states(
         child.error_code = event.error_code
         child.output = None
         child.route = None
+        if for_result and is_direct:
+          child.own_route = None
         child.transfer_to_agent = None
 
     # 6. Extract interrupts and their schemas
